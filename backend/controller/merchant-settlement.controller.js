@@ -7,6 +7,7 @@ import path from "path";
 import PDFDocument from "pdfkit";
 import {
 	calculateMdr, moneyUnits, preciseMoney, settlementExpenseAmount, sumMoney,
+	roundedPercentageAmount, roundSettlementMoney as roundMoney,
 } from "../services/settlement-money.service.js";
 import {
 	acquirerMatchRegex,
@@ -54,14 +55,6 @@ import { MerchantFeeChangeRequest } from "../models/merchant-fee-change-request.
 | Basic helpers
 |--------------------------------------------------------------------------
 */
-
-const roundMoney = (value) => {
-	const number = Number(value || 0);
-
-	if (!Number.isFinite(number)) return 0;
-
-	return Math.round((number + Number.EPSILON) * 100) / 100;
-};
 
 const normalizeText = (value) =>
 	String(value || "")
@@ -300,7 +293,7 @@ const toCents = (value) => {
 
 	if (!Number.isFinite(number)) return 0;
 
-	return Math.round((number + Number.EPSILON) * 100);
+	return Math.round(roundMoney(number) * 100);
 };
 
 const fromCents = (value) => roundMoney(Number(value || 0) / 100);
@@ -324,26 +317,6 @@ const removeInternalCents = (map) => {
 	for (const item of Object.values(map || {})) {
 		delete item._units;
 	}
-};
-
-const percentToBasisPoints = (percent) => {
-	const number = Number(percent || 0);
-
-	if (!Number.isFinite(number)) return 0;
-
-	return Math.round(number * 100);
-};
-
-const percentFeeCents = (amountCents, percent) => {
-	const basisPoints = percentToBasisPoints(percent);
-
-	/*
-		Use floor so deductions never overcharge merchant.
-		Example:
-		34.64 * 5.25% = 1.8186
-		fee = 1.81, not 1.82
-	*/
-	return Math.floor((Number(amountCents || 0) * basisPoints) / 10000);
 };
 
 const parseAccountIds = (value) =>
@@ -1677,8 +1650,6 @@ const calculateFees = ({ row, fee, sourceFileType }) => {
 	 */
 	const capturedAmount = salesAmount;
 
-	const capturedCents = toCents(capturedAmount);
-
 	/*
 	 * MDR, Approval and RR apply to actual successful processing rows,
 	 * not timestamp adjustment rows.
@@ -1688,7 +1659,7 @@ const calculateFees = ({ row, fee, sourceFileType }) => {
 		: 0;
 
 	const rollingReserveAmount = isSuccess
-		? fromCents(percentFeeCents(capturedCents, fee.rollingReservePercent))
+		? roundedPercentageAmount(capturedAmount, fee.rollingReservePercent || 0)
 		: 0;
 
 	const approvalFee = isSuccess ? roundMoney(fee.approvalFee) : 0;
@@ -2418,16 +2389,23 @@ const getMerchantEmailRecipients = async ({
 */
 
 const MDR_CALCULATION_VERSION = 2;
+const ROUNDING_CALCULATION_VERSION = 1;
 
-// Correct legacy transaction MDR in memory; retain every other stored charge.
-export const withPreciseTransactionMdr = (txn) => {
-	const rate = txn.feeConfigId?.mdrPercent;
-	if (!isSuccessStatus(normalizeUpper(txn.status), txn.sourceFileType) || rate == null) return txn;
-	const mdrFee = calculateMdr(txn.capturedAmount || 0, rate);
+// Refresh calculated percentage charges in memory, retaining stored fixed fees.
+export const withCalculatedTransactionFees = (txn) => {
+	if (!isSuccessStatus(normalizeUpper(txn.status), txn.sourceFileType)) return txn;
+	const fee = txn.feeConfigId || {};
+	const mdrFee = fee.mdrPercent == null ? Number(txn.mdrFee || 0)
+		: calculateMdr(txn.capturedAmount || 0, fee.mdrPercent);
+	const rollingReserveAmount = fee.rollingReservePercent == null ? Number(txn.rollingReserveAmount || 0)
+		: roundedPercentageAmount(txn.capturedAmount || 0, fee.rollingReservePercent);
+	const adjustment = sumMoney([
+		mdrFee, rollingReserveAmount, -(txn.mdrFee || 0), -(txn.rollingReserveAmount || 0),
+	]);
 	return {
-		...txn, mdrFee,
-		totalFees: sumMoney([txn.totalFees || 0, -(txn.mdrFee || 0), mdrFee]),
-		netSettlement: sumMoney([txn.netSettlement || 0, txn.mdrFee || 0, -mdrFee]),
+		...txn, mdrFee, rollingReserveAmount,
+		totalFees: sumMoney([txn.totalFees || 0, adjustment]),
+		netSettlement: sumMoney([txn.netSettlement || 0, -adjustment]),
 	};
 };
 
@@ -2475,7 +2453,7 @@ export const buildMerchantReportData = async ({
 		.populate("feeConfigId")
 		.sort({ transactionDate: 1 })
 		.lean();
-	const transactions = storedTransactions.map(withPreciseTransactionMdr);
+	const transactions = storedTransactions.map(withCalculatedTransactionFees);
 
 	const first = transactions[0];
 
@@ -3120,6 +3098,7 @@ export const buildMerchantReportData = async ({
 	removeInternalCents(daySummaryMap);
 	return {
 		mdrCalculationVersion: MDR_CALCULATION_VERSION,
+		roundingCalculationVersion: ROUNDING_CALCULATION_VERSION,
 		merchantName: first?.merchantCompanyName || "Unknown Merchant",
 		memberId: first?.memberId || memberId,
 		partnerName: first?.partnerName || "",
@@ -3549,8 +3528,9 @@ export const getReportTransactionQuery = (report, matchStatus = "matched") => {
 };
 
 export const refreshSettlementMdr = async (report) => {
-	if (report.reportData?.mdrCalculationVersion === MDR_CALCULATION_VERSION ||
-		report.mdrCalculationVersion === MDR_CALCULATION_VERSION) return report;
+	const savedData = report.reportData || report;
+	if (savedData.mdrCalculationVersion === MDR_CALCULATION_VERSION &&
+		savedData.roundingCalculationVersion === ROUNDING_CALCULATION_VERSION) return report;
 	if (!report._id || !report.settlementBatchId || !report.memberId) return report;
 	const data = await buildMerchantReportData({
 		settlementBatchId: report.settlementBatchId._id || report.settlementBatchId,
@@ -3560,7 +3540,8 @@ export const refreshSettlementMdr = async (report) => {
 		const groups = {};
 		for (const row of Object.values(rows || {})) {
 			const key = JSON.stringify([row.currency, row.brandGroup,
-				row.appliedRateRegion || row.countryCategory || "ALL", Number(row.mdrPercent || 0)]);
+				row.appliedRateRegion || row.countryCategory || "ALL", Number(row.mdrPercent || 0),
+				Number(row.rollingReservePercent || 0)]);
 			groups[key] = sumMoney([groups[key] || 0, row.capturedAmount]);
 		}
 		return groups;
@@ -3570,17 +3551,18 @@ export const refreshSettlementMdr = async (report) => {
 	if (Object.keys(savedRates).length &&
 		(Object.keys(savedRates).length !== Object.keys(currentRates).length ||
 			Object.entries(savedRates).some(([key, amount]) => moneyUnits(amount) !== moneyUnits(currentRates[key])))) {
-		settlementDownloadError("Cannot refresh MDR: configured rates differ from the saved report. Review the rates and regenerate this report.", 409);
+		settlementDownloadError("Cannot refresh settlement: configured rates differ from the saved report. Review the rates and regenerate this report.", 409);
 	}
-	// A read must never silently change the saved transaction scope or other fees.
+	// Only MDR, rolling reserve and settlement expense are recalculated; other
+	// charges and the saved transaction scope must still reconcile exactly.
 	const preservedFields = ["capturedAmount", "reversalAmount", "chargebackAmount", "approvalFee",
-		"declineFee", "reversalFee", "chargebackFee", "rollingReserveAmount",
+		"declineFee", "reversalFee", "chargebackFee",
 		"txns", "successTxns", "failedTxns", "adjustmentTxns", "settlementExpensePercent"];
 	if (data.summary.totalTransactions !== report.summary?.totalTransactions ||
 		Object.keys(data.currencySummary).length !== Object.keys(report.currencySummary || {}).length ||
 		Object.entries(data.currencySummary).some(([currency, row]) => !report.currencySummary?.[currency] ||
 			preservedFields.some((field) => moneyUnits(row[field]) !== moneyUnits(report.currencySummary[currency][field])))) {
-		settlementDownloadError("Cannot refresh MDR: saved report transactions or non-MDR charges have changed. Regenerate this report.", 409);
+		settlementDownloadError("Cannot refresh settlement: saved report transactions or fixed charges have changed. Regenerate this report.", 409);
 	}
 	return {
 		...report, summary: data.summary, currencySummary: data.currencySummary,
@@ -7175,7 +7157,7 @@ export const buildSettlementExcelBuffer = async (report) => {
 		.populate("feeConfigId")
 		.sort({ transactionDate: 1 })
 		.lean();
-	const matchedTransactions = storedMatchedTransactions.map(withPreciseTransactionMdr);
+	const matchedTransactions = storedMatchedTransactions.map(withCalculatedTransactionFees);
 
 	const unmatchedTransactions = await MerchantTransaction.find(
 		getReportTransactionQuery(report, "unmatched_fee"),

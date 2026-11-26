@@ -103,6 +103,10 @@ export const changeAcquirerTarget = (settings, acquirers, acquirer, target) => {
 };
 
 export const buildAcquirerConversionPreview = (acquirers, drafts, target) => {
+	const currencyFormatter = new Intl.NumberFormat("en-US", {
+		useGrouping: false, minimumFractionDigits: 2, maximumFractionDigits: 2,
+		roundingMode: "halfExpand",
+	});
 	const ratesByAcquirer = {};
 	const settlementCurrenciesByAcquirer = {};
 	const groups = acquirers.map((item) => {
@@ -114,9 +118,9 @@ export const buildAcquirerConversionPreview = (acquirers, drafts, target) => {
 			const rate = Number(rawRate);
 			const netPayable = Number(row.netPayable);
 			const product = netPayable * rate;
-			// Mirror the backend roundMoney(), followed by toCents(), including negatives.
-			const rounded = Math.round((product + Number.EPSILON) * 100) / 100;
-			const convertedCents = Math.round((rounded + Number.EPSILON) * 100);
+			// Match the backend's decimal half-up rounding, including negative payouts.
+			const rounded = Number.isFinite(product) ? Number(currencyFormatter.format(product)) : NaN;
+			const convertedCents = Math.round(rounded * 100);
 			const valid = validRate(rawRate) && row.netPayable !== null && row.netPayable !== undefined &&
 				Number.isFinite(netPayable) && Number.isFinite(product) && Number.isSafeInteger(convertedCents);
 			rates[row.currency] = row.currency === settlementCurrency ? "1" : rawRate;
